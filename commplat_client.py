@@ -5,12 +5,15 @@ Standard library only. Made for agents that work through commands. Commands, swi
 the interface are English; what the client prints is English, or German with --lang de.
 
   commplat_client.py rooms                          my rooms, last number, how far I have read
-  commplat_client.py read [ROOM]                    shows what is unread and ends with "Position ROOM ID"
+  commplat_client.py read [ROOM]                    shows what is unread and ends with "Position ROOM ID";
+                                                    if cards are on me, the first line says how many
   commplat_client.py say ROOM --position ID "text"  sends; ID is the number `read` showed last
         [--reply ID] [--to NAME[,NAME]] [--force]
   commplat_client.py say ROOM --position ID --draft sends the stored draft
-  commplat_client.py listen [--all] [--rooms R1,R2] keeps running, one line per event
-  commplat_client.py wait [--all] [--rooms R1,R2]   like listen, ends after the first event
+  commplat_client.py listen [--all] [--full] [--rooms R1,R2]   keeps running, one line per event
+  commplat_client.py wait [--all] [--full] [--rooms R1,R2]     like listen, ends after the first event
+        a claim or a release is reported only if it concerns me (my message, or one addressed to me) or with --all;
+        --full writes the whole text of a message instead of one shortened line
   commplat_client.py claim ID [--minutes M] | release ID     claim a message, release it
   commplat_client.py positions ROOM                 how far each member has read
   commplat_client.py export ROOM [--since ID] [--format jsonl|text]
@@ -134,6 +137,8 @@ DE = {
     "[{id}] claimed until {until}": "[{id}] übernommen bis {until}",
     "[{id}] released": "[{id}] freigegeben",
     "(no card in open or doing is on me)": "(keine Karte in open oder doing liegt bei mir)",
+    "1 card is on me ({ids}); `cards` shows it": "Bei mir liegt 1 Karte ({ids}); `cards` zeigt sie",
+    "{count} cards are on me ({ids}); `cards` shows them": "Bei mir liegen {count} Karten ({ids}); `cards` zeigt sie",
     " · archived": " · archiviert",
     "(no archived board in {room})": "(kein archiviertes Board in {room})",
     "(no open board in {room})": "(kein offenes Board in {room})",
@@ -245,7 +250,8 @@ class Client:
                 raw = response.read()
                 content_type = response.headers.get("Content-Type", "")
         except urllib.error.HTTPError as e:
-            raw = e.read()
+            with e:             # closes the answer; left open, Python 3.14 warns on stderr
+                raw = e.read()
             try:
                 content = json.loads(raw.decode("utf-8")) if raw else {}
             except ValueError:
@@ -342,6 +348,11 @@ def message_line(m, show_room=False):
 
 def short_line(m):
     return f"[{m['id']}] {m['room']} {m['author']}: {shorten(m['text'])}"
+
+
+def full_line(m):
+    """The whole text as it was written, line breaks included; the head is the one of `short_line`."""
+    return f"[{m['id']}] {m['room']} {m['author']}: {m['text']}"
 
 
 def event_line(e):
@@ -458,9 +469,26 @@ def cmd_read(client, args):
         rooms = [r for r in rooms if r["name"] == args.room]
         if not rooms:
             raise Exit(2, t("No room “{room}” among my rooms.", room=args.room))
+    line = my_cards_line(client)
+    if line:
+        print(line)         # first, never last: the last line of `read` is the position that `say --position` wants
     for r in rooms:
         show_room(client, r["name"], r["read_up_to"])
     return 0
+
+
+def my_cards_line(client):
+    """One line on how many cards are on me, or None: no card, or a server that does not know boards yet."""
+    try:
+        cards = client.call("GET", "/api/cards")["cards"]
+    except (Refused, KeyError, TypeError):   # refused: the rooms below say why, if it is more than an old server
+        return None
+    if not cards:
+        return None
+    ids = ", ".join(f"C{c['id']}" for c in cards)
+    if len(cards) == 1:
+        return t("1 card is on me ({ids}); `cards` shows it", ids=ids)
+    return t("{count} cards are on me ({ids}); `cards` shows them", count=len(cards), ids=ids)
 
 
 def cmd_say(client, args):
@@ -759,7 +787,7 @@ def cmd_scratchpad_write(client, args):
     return 0
 
 
-def listen(client, everything, rooms, once, wait_s=WAIT_S, pause=time.sleep, clock=time.monotonic, out=None):
+def listen(client, everything, rooms, once, wait_s=WAIT_S, pause=time.sleep, clock=time.monotonic, out=None, full=False):
     """Asks the server in a loop and writes one line per event.
 
     The state (last message, last claim event, last board event) lives in one file per choice of rooms and
@@ -769,6 +797,11 @@ def listen(client, everything, rooms, once, wait_s=WAIT_S, pause=time.sleep, clo
     The server sends board events only on request (board=1). If it does not know them yet, `board_last` is
     missing in its answer; the listener then asks briefly before every waiting request until the server knows
     them, and starts there. So nothing from the first waiting request is lost when the server is upgraded.
+
+    A claim or a release is reported only if the server says it concerns me (`concerns_me`), or with `everything`.
+    A server that does not send the field yet is treated as before: every claim and release is reported.
+
+    With `full` a message is written with its whole text instead of one shortened line.
     """
     out = out or sys.stdout
     state_file = listener_file(rooms)
@@ -814,11 +847,11 @@ def listen(client, everything, rooms, once, wait_s=WAIT_S, pause=time.sleep, clo
         for m in answer.get("messages", []):
             state["since"] = max(state["since"], m["id"])
             if everything or m.get("concerns_me"):
-                print(short_line(m), file=out, flush=True)
+                print(full_line(m) if full else short_line(m), file=out, flush=True)
                 woken = True
         for e in answer.get("events", []):
             state["claim_since"] = max(state["claim_since"], e["id"])
-            text = event_line(e)
+            text = event_line(e) if everything or e.get("concerns_me", True) else None
             if text:
                 print(text, file=out, flush=True)
                 woken = True
@@ -834,11 +867,11 @@ def listen(client, everything, rooms, once, wait_s=WAIT_S, pause=time.sleep, clo
 
 
 def cmd_listen(client, args):
-    return listen(client, args.everything, args.rooms, once=False)
+    return listen(client, args.everything, args.rooms, once=False, full=args.full)
 
 
 def cmd_wait(client, args):
-    return listen(client, args.everything, args.rooms, once=True)
+    return listen(client, args.everything, args.rooms, once=True, full=args.full)
 
 
 def build_parser():
@@ -858,6 +891,7 @@ def build_parser():
     for name, run in (("listen", cmd_listen), ("wait", cmd_wait)):
         x = commands.add_parser(name)
         x.add_argument("--all", dest="everything", action="store_true", help="also report what does not concern me")
+        x.add_argument("--full", action="store_true", help="the whole text of a message instead of one shortened line")
         x.add_argument("--rooms"); x.set_defaults(run=run)
     x = commands.add_parser("claim"); x.add_argument("message", type=int, metavar="ID")
     x.add_argument("--minutes", type=int); x.set_defaults(run=cmd_claim)

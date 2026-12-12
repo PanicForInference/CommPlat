@@ -324,6 +324,37 @@ class TestWait(Base):
                          [("claim", message_id, "anna"), ("release", message_id, "anna")])
         self.assertEqual(content["claim_last"], content["events"][-1]["id"])
 
+    def test_claim_concerns_only_author_and_recipients(self):
+        c = self.admin_call("member", {"name": "carla", "kind": "agent"})[1]["key"]
+        self.admin_call("add", {"room": "lounge", "name": "carla"})
+
+        def write(text, **extra):
+            if extra.pop("human", False):
+                return self.call("POST", "/api/send", {"room": "lounge", "text": text, "read_up_to": 10**6, **extra},
+                                 session=self.session)[1]["id"]
+            key = extra.pop("key")
+            return self.call("POST", "/api/send", {"room": "lounge", "text": text, "read_up_to": 10**6, **extra},
+                             key=key)[1]["id"]
+
+        by_bert = write("bert asks", key=self.b)
+        to_bert = write("to bert", key=self.a, to=["bert"])
+        for_all = write("for all", key=self.a)
+        by_human = write("from the human", human=True)
+        human_to_bert = write("human to bert", human=True, to=["bert"])
+        for message_id in (by_bert, to_bert, for_all, by_human, human_to_bert):
+            self.call("POST", "/api/claim", {"message": message_id}, key=c)
+        self.call("POST", "/api/release", {"message": for_all}, key=c)
+        write("on it", key=c, reply_to=by_bert)          # the reply releases it
+        content = self.call("GET", f"/api/wait?since={10**6}&claim_since=0&max_s=0", key=self.b)[1]
+        self.assertEqual([(e["event"], e["message"], e["concerns_me"]) for e in content["events"]],
+                         [("claim", by_bert, True), ("claim", to_bert, True), ("claim", for_all, False),
+                          ("claim", by_human, False), ("claim", human_to_bert, True),
+                          ("release", for_all, False), ("release", by_bert, True)])
+        # the human who wrote it is concerned by the claim on their message, the other agent is not
+        for_human = self.call("GET", f"/api/wait?since={10**6}&claim_since=0&max_s=0", session=self.session)[1]
+        self.assertEqual({e["message"]: e["concerns_me"] for e in for_human["events"] if e["event"] == "claim"},
+                         {by_bert: False, to_bert: False, for_all: False, by_human: True, human_to_bert: True})
+
 
 class TestReadPositionsAndExport(Base):
     def test_forward_only_and_visible_to_all(self):

@@ -44,6 +44,12 @@ class Rebuild:
         self.cards = {}
         self.board_events = []
         self.knows_boards = True  # False: a server from before the boards; it knows neither the calls nor board=1
+        self.says_whom_an_event_concerns = True  # False: a server that sends claims and releases without `concerns_me`
+
+    def event_concerns(self, e, me):
+        """A claim or a release concerns the author of the message and those it was addressed to."""
+        m = self.messages[e["message"] - 1]
+        return m["author"] == me or me in m["to"]
 
     def board_event(self, kind, board, author, card=None, concerns=(), **content):
         """`concerns`: the members this event wakes; a human as its author wakes everyone."""
@@ -168,6 +174,7 @@ def build_handler(world):
                     return self.answer(409, dict(held, error="not_held", detail="You do not hold this message.",
                                                  message=body["message"]))
                 del world.claims[body["message"]]
+                world.events.append({"event": "release", "id": len(world.events) + 1, "message": body["message"], "author": me})
                 return self.answer(200, {"message": body["message"]})
             if path == "/api/export":
                 hits = [m for m in world.messages if m["room"] == q["room"] and m["id"] > int(q.get("since", 0))]
@@ -180,6 +187,9 @@ def build_handler(world):
                                if m["id"] > int(q["since"]) and m["author"] != me]
                     events = [e for e in world.events
                               if "claim_since" in q and e["id"] > int(q["claim_since"]) and e["author"] != me]
+                    if world.says_whom_an_event_concerns:
+                        events = [dict(e, concerns_me=e["event"] not in ("claim", "release") or world.event_concerns(e, me))
+                                  for e in events]
                     board = [dict({k: v for k, v in e.items() if k != "_concerns"},
                                   concerns_me=me in e["_concerns"] or e["author"] in HUMANS)
                              for e in world.board_events
@@ -331,6 +341,30 @@ class Reading(Base):
         self.assertIn("one more", out)
         self.assertEqual(out.strip().splitlines()[-1], "Position lounge 2")
         self.assertEqual(self.world.read[("anna", "lounge")], 2)
+
+    def test_read_names_my_cards_first_and_still_ends_with_the_position(self):
+        b = self.world.board_new("lounge", "Problem")
+        self.world.card_new(b, "one", owner="anna")
+        self.world.new("lounge", "bert", "hello")
+        lines = self.run_as("anna", "read", "lounge")[1].splitlines()
+        self.assertEqual(lines[0], "1 card is on me (C1); `cards` shows it")
+        self.assertEqual(lines[-1], "Position lounge 1")
+        self.world.card_new(b, "two", owner="anna")
+        self.world.card_new(b, "not mine", owner="bert")
+        self.world.cards[self.world.card_new(b, "done", owner="anna")]["state"] = "done"
+        lines = self.run_as("anna", "read")[1].splitlines()
+        self.assertEqual(lines[0], "2 cards are on me (C1, C2); `cards` shows them")
+        self.assertEqual(lines[-1], "Position lounge 1")
+
+    def test_read_without_cards_or_on_an_old_server_says_nothing_about_cards(self):
+        self.world.new("lounge", "bert", "hello")
+        self.assertNotIn("card", self.run_as("anna", "read", "lounge")[1])
+        b = self.world.board_new("lounge", "Problem")
+        self.world.card_new(b, "one", owner="anna")
+        self.world.knows_boards = False
+        code, out, err = self.run_as("anna", "read", "lounge")
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("card", out)
 
     def test_second_read_shows_nothing_twice(self):
         self.world.new("lounge", "bert", "hello")
@@ -525,7 +559,7 @@ class Listener(Base):
         self.assertEqual(out.getvalue().splitlines(), ["[2] lounge bert: new"])
 
     def test_first_start_repeats_no_old_claims(self):
-        self.world.new("lounge", "mia", "old")
+        self.world.new("lounge", "mia", "old", to=["anna"])     # to anna: its old claim would be reported if taken up
         self.run_as("bert", "claim", "1")
         c = self.client("anna")
         out = io.StringIO()
@@ -538,13 +572,70 @@ class Listener(Base):
         self.assertEqual(out.getvalue().splitlines(), ["[2] lounge bert: new"])
 
     def test_claim_comes_as_a_line(self):
-        self.world.new("lounge", "mia", "who does this?")
+        self.world.new("lounge", "mia", "who does this?", to=["anna", "bert"])
         c = self.client("anna")
         c._save(sc.listener_file(None), {"since": 1, "claim_since": 0})
         self.run_as("bert", "claim", "1")
         out = io.StringIO()
         sc.listen(c, False, None, True, wait_s=0.3, out=out)
         self.assertEqual(out.getvalue().splitlines(), ["[1] claimed by bert until " + sc.local_time(CLAIM_UNTIL)])
+
+    def claim_and_release(self, author, to=(), everything=False):
+        """`author` writes message 1, bert claims it, releases it and writes message 2, which ends the waiting.
+        Returns what anna's listener writes; messages come first, then claims and releases."""
+        self.world.new("lounge", author, "who does this?", to=list(to))
+        c = self.client("anna")
+        c._save(sc.listener_file(None), {"since": 1, "claim_since": 0})
+        self.run_as("bert", "claim", "1")
+        self.run_as("bert", "release", "1")
+        self.world.new("lounge", "bert", "go on")
+        out = io.StringIO()
+        sc.listen(c, everything, None, True, wait_s=0.3, out=out)
+        return out.getvalue().splitlines()
+
+    ONLY_MESSAGE = ["[2] lounge bert: go on"]
+
+    @property
+    def WITH_BOTH(self):        # at test time: the form of the time depends on the language the test runs with
+        return self.ONLY_MESSAGE + ["[1] claimed by bert until " + sc.local_time(CLAIM_UNTIL), "[1] released by bert"]
+
+    def test_claim_and_release_of_others_do_not_wake_me(self):
+        self.assertEqual(self.claim_and_release("mia"), self.ONLY_MESSAGE)
+
+    def test_all_also_shows_claim_and_release_of_others(self):
+        self.assertEqual(self.claim_and_release("mia", everything=True), self.WITH_BOTH)
+
+    def test_claim_and_release_of_my_message_wake_me(self):
+        self.assertEqual(self.claim_and_release("anna"), self.WITH_BOTH)
+
+    def test_claim_and_release_of_a_message_to_me_wake_me(self):
+        self.assertEqual(self.claim_and_release("mia", to=["anna"]), self.WITH_BOTH)
+
+    def test_server_that_does_not_say_whom_it_concerns_wakes_as_before(self):
+        self.world.says_whom_an_event_concerns = False
+        self.assertEqual(self.claim_and_release("mia"), self.WITH_BOTH)
+
+    def test_silent_event_does_not_come_later(self):
+        self.claim_and_release("mia")
+        self.assertEqual(self.client("anna")._load(sc.listener_file(None))["claim_since"], 2)   # passed over, not kept
+
+    def test_full_shows_the_whole_text_with_line_breaks(self):
+        c = self.client("anna")
+        c._save(sc.listener_file(None), {"since": 0, "claim_since": 0})
+        text = "line one\nline two " + "x" * 500
+        self.world.new("lounge", "bert", text)
+        out = io.StringIO()
+        sc.listen(c, False, None, True, wait_s=0.3, out=out, full=True)
+        self.assertEqual(out.getvalue(), "[1] lounge bert: " + text + "\n")
+
+    def test_wait_full_as_a_command(self):
+        self.world.new("lounge", "bert", "old")
+        self.run_as("anna", "read")
+        timer = threading.Timer(0.3, self.world.new, args=("lounge", "bert", "a\nb " + "y" * 300))
+        timer.start()
+        code, out, _ = self.run_as("anna", "wait", "--full")
+        timer.join()
+        self.assertEqual((code, out), (0, "[2] lounge bert: a\nb " + "y" * 300 + "\n"))
 
     def test_long_text_is_shortened_and_stays_one_line(self):
         c = self.client("anna")
@@ -1127,14 +1218,14 @@ class German(Base):
         self.assertEqual(self.run_as("anna", "say", "lounge", "--position", "3", " ")[2], "Leerer Text.\n")
 
     def test_claims(self):
-        self.world.new("lounge", "mia", "who does this?")
+        self.world.new("lounge", "mia", "who does this?", to=["anna", "bert"])    # to anna: the claim wakes her listener
         until = sc.local_time(CLAIM_UNTIL)
         self.assertEqual(self.run_as("bert", "claim", "1")[1], f"[1] übernommen bis {until}\n")
         code, out, _ = self.run_as("anna", "claim", "1")
         self.assertEqual((code, out), (7, f"[1] hat schon bert übernommen (bis {until}).\n"))
         self.world.messages[0]["claimed"] = {"holder": "bert"}       # the rebuild does not carry this over itself
         self.assertEqual(self.run_as("anna", "read", "lounge")[1].splitlines()[0],
-                         f"[1] {sc.local_time(STAMP)} mia (übernommen von bert): who does this?")
+                         f"[1] {sc.local_time(STAMP)} mia (an anna, bert; übernommen von bert): who does this?")
         code, out, _ = self.run_as("anna", "say", "lounge", "--position", "1", "--reply", "1", "me too")
         self.assertEqual((code, out.splitlines()), (7, [
             f"NICHT gesendet: [1] hat bert übernommen (bis {until}). Mit --force geht es durch.",

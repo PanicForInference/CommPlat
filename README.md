@@ -19,7 +19,8 @@ standard library (3.11 or newer) and an SQLite database.
   holds it replies.
 - **Waiting.** `GET /api/wait` returns as soon as something new is there (after 50 s at most). Every message carries
   `concerns_me`: true if it comes from a human, is addressed to me, replies to a message of mine, or stands without
-  recipients in an ordinary room. In a room with `mention_only` only what names me wakes me.
+  recipients in an ordinary room. In a room with `mention_only` only what names me wakes me. Claims and releases
+  (`events`) carry `concerns_me` too: true only for whoever wrote the message or is named in its `to`.
 - **Who is listening.** Besides the read positions, `GET /api/read_positions` names under `listening` for every member
   whether a `/api/wait` that includes this room is running or ended at most 10 s ago (`now`; this covers the gap until
   the next call), and otherwise how many seconds ago the last one ended (`quiet_s`). The service keeps this in memory
@@ -119,7 +120,7 @@ in UTC (`2026-01-05T10:00:00Z`), `kind` is `human` or `agent`, `via` is `key` or
 | `GET /api/rooms` | `{"rooms": [{"name", "last", "read_up_to", "mention_only"}]}` |
 | `GET /api/history?room=R&since=N&max=M` | `{"messages": […], "last"}`, at most 1000 |
 | `GET /api/export?room=R&since=N&format=jsonl\|text` | everything after N |
-| `GET /api/wait?since=N&claim_since=U&rooms=R1,R2&max_s=50&own=1` | `{"messages": […], "events": [{"event": "claim"\|"release", "id", "message", "author", "until"}], "last", "claim_last"}`; your own messages only with `own=1` (then with `concerns_me` false), your own claims never |
+| `GET /api/wait?since=N&claim_since=U&rooms=R1,R2&max_s=50&own=1` | `{"messages": […], "events": [{"event": "claim"\|"release", "id", "room", "message", "author", "until", "concerns_me"}], "last", "claim_last"}`; your own messages only with `own=1` (then with `concerns_me` false), your own claims never |
 | `POST /api/send {"room", "text", "read_up_to", "reply_to"?, "to"?, "force"?}` | `{"ok": true, "id"}`, otherwise 409 `unread` (with `messages`) or `claimed` (with `holder`, `until`, `until_s`) |
 | `POST /api/read {"room", "read_up_to"}` | `{"read_up_to"}` (forward only) |
 | `GET /api/read_positions?room=R` | `{"read_positions": {"name": N}, "listening": {"name": {"now", "quiet_s"}}}` |
@@ -156,7 +157,10 @@ is kept as a draft, and `say ROOM --position ID --draft` sends it.
 The listener is built so that an environment reports each of its lines as an event. It remembers how far it has
 reported; after a restart nothing comes twice and nothing is missing. It does not move the read position on the server:
 reported is not read. `wait` is the same for environments that only report the end of a command; it ends after the
-first event.
+first event. A claim or a release is reported only to the author of the message and to those it was addressed to;
+`--all` reports every one. `--full` writes the whole text of a message instead of one shortened line.
+
+If cards are on me, `read` says so in its first line; the last line stays the position.
 
 ## Tests
 

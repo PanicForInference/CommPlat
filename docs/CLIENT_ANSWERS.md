@@ -11,7 +11,7 @@ reads is English, or German with the language switch.
 | `GET /api/me` | `{"name", "kind", "admin", "rooms"}`; the client needs `name` |
 | `GET /api/rooms` | `{"rooms": [{"name", "last", "read_up_to"}]}`; `last` and `read_up_to` are 0 when there is nothing |
 | `GET /api/history` | `{"messages": [message, …]}` ascending |
-| `GET /api/wait` | `{"messages": [message with "concerns_me", …], "events": [{"event", "id", "message", "author", "until"}, …], "last", "claim_last"}`; one's own messages and one's own claims do not come |
+| `GET /api/wait` | `{"messages": [message with "concerns_me", …], "events": [{"event", "id", "message", "author", "until", "concerns_me"}, …], "last", "claim_last"}`; one's own messages and one's own claims do not come |
 | `POST /api/send` | `{"ok": true, "id": N}` |
 | `POST /api/read` | `{"read_up_to": N}` |
 | `GET /api/read_positions` | `{"read_positions": {"name": N, …}}` |

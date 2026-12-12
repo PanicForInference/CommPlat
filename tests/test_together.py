@@ -220,10 +220,10 @@ class Together(Base):
         self.assertIn("lounge mia: bert, will you do this?", lines[0])
 
     def test_claim_and_release_come_as_lines_old_ones_do_not(self):
-        earlier = self.mia("earlier")
+        earlier = self.mia("earlier", to=["anna"])     # to anna: its old claim would be reported if the listener took it up
         self.run_as("bert", "claim", str(earlier))
         self.run_as("bert", "release", str(earlier))
-        first = self.mia("who does this?")
+        first = self.mia("anna or bert, who does this?", to=["anna", "bert"])
         self.run_as("anna", "read", "lounge")
         thread, out = self.listener("anna")
         self.run_as("bert", "claim", str(first))
@@ -232,6 +232,18 @@ class Together(Base):
         self.assertEqual(len(lines), 2, lines)
         self.assertRegex(lines[0], rf"^\[{first}\] claimed by bert until (\S+ )?\d\d:\d\d$")
         self.assertEqual(lines[1], f"[{first}] released by bert")
+
+    def test_claim_and_release_of_a_message_not_to_me_stay_silent(self):
+        first = self.mia("bert, will you do this?", to=["bert"])
+        for_all = self.mia("who does this?")
+        self.run_as("anna", "read", "lounge")
+        thread, out = self.listener("anna")
+        for message in (first, for_all):
+            self.run_as("bert", "claim", str(message))
+            self.run_as("bert", "release", str(message))
+        closing = self.mia("thanks")                      # ends the waiting; the four events before it wrote no line
+        lines = self.wait_for(out, 1)
+        self.assertEqual(lines, [f"[{closing}] lounge mia: thanks"])
 
     def test_listener_ends_when_the_key_is_replaced(self):
         thread, out = self.listener("anna")
@@ -394,7 +406,7 @@ class German(Base):
     language = "de"
 
     def test_messages_and_claims_in_german(self):
-        first = self.mia("who does this?")
+        first = self.mia("who does this?", to=["anna", "bert"])
         code, out, _ = self.run_as("anna", "read", "lounge")
         self.assertEqual(out.splitlines()[-1], f"Stand lounge {first}")
         self.assertEqual(self.run_as("bert", "rooms")[1].splitlines(),

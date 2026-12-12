@@ -933,10 +933,13 @@ class Platform:
                     messages.append(d)
                 events = []
                 if claim_since is not None:
-                    for e in self.db.execute(f"SELECT * FROM event WHERE room IN ({marks}) AND id > ? AND author != ? ORDER BY id",
-                                             (*mine, claim_since, who)):
+                    # a claim or release concerns only whoever wrote the message or was named in its “to”
+                    for e in self.db.execute(
+                            "SELECT e.*, m.author AS writer, m.recipients AS recipients FROM event e JOIN message m ON m.id = e.message "
+                            f"WHERE e.room IN ({marks}) AND e.id > ? AND e.author != ? ORDER BY e.id", (*mine, claim_since, who)):
                         events.append({"event": e["kind"], "id": e["id"], "room": e["room"], "message": e["message"],
-                                       "author": e["author"], "until": _iso(e["until"]) if e["until"] else None})
+                                       "author": e["author"], "until": _iso(e["until"]) if e["until"] else None,
+                                       "concerns_me": e["writer"] == who or who in json.loads(e["recipients"])})
                 board_events = []
                 if board:
                     for e in self.db.execute(f"SELECT * FROM board_event WHERE room IN ({marks}) AND id > ? AND author != ? ORDER BY id",
